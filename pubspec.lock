@@ -309,10 +309,10 @@ packages:
     dependency: transitive
     description:
       name: cnativeapi
-      sha256: c43703998995e132b0656d2b8a95ed2bedc6b22ccee2c827bcdc075e0330e319
+      sha256: 4a281253842a2041eb7a877827f4f0bffd8dc395145a6c0ad177e7b8536317f0
       url: "https://pub.dev"
     source: hosted
-    version: "0.5.10"
+    version: "0.5.11"
   code_assets:
     dependency: transitive
     description:
@@ -1282,18 +1282,18 @@ packages:
     dependency: "direct main"
     description:
       name: nativeapi
-      sha256: "118045bb549cb6fabad472a3a22a537e7310bbf20097350f5027808b4a5853ce"
+      sha256: "05a97ab5a63a403569cfa8a2985136adee09d2a78a186531145f6c8c88e20a79"
       url: "https://pub.dev"
     source: hosted
-    version: "0.5.10"
+    version: "0.5.11"
   nativeapi_flutter:
     dependency: transitive
     description:
       name: nativeapi_flutter
-      sha256: "357a405c69212f5157da1bd3be183a53c2b841d0de0eb51f4a3947913712aec4"
+      sha256: "78067e9d13394a723b6d28a0962e6a5341756737c45f72f2b7082699b74d87f9"
       url: "https://pub.dev"
     source: hosted
-    version: "0.5.10"
+    version: "0.5.11"
   nm:
     dependency: "direct main"
     description:
