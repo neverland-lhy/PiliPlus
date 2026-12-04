@@ -17,14 +17,29 @@ index 2c7a930..66d7860 100644
  #endif  // VIDEO_OUTPUT_H_
 \ No newline at end of file
 diff --git a/media_kit_video/linux/texture_gl.cc b/media_kit_video/linux/texture_gl.cc
-index da67216..6139964 100644
+index da67216..79868ab 100644
 --- a/media_kit_video/linux/texture_gl.cc
 +++ b/media_kit_video/linux/texture_gl.cc
-@@ -137,7 +137,25 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
+@@ -11,6 +11,13 @@
+ #include <epoxy/gl.h>
+ #include <epoxy/egl.h>
+ 
++#include <stdio.h>
++
++gint64 media_kit_populate_count = 0;
++gint64 media_kit_populate_total_us = 0;
++gint64 media_kit_mpv_render_us = 0;
++gint64 media_kit_blit_us = 0;
++
+ // EGLImage extension function pointers
+ typedef EGLImageKHR (*PFNEGLCREATEIMAGEKHRPROC)(EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLint *attrib_list);
+ typedef EGLBoolean (*PFNEGLDESTROYIMAGEKHRPROC)(EGLDisplay dpy, EGLImageKHR image);
+@@ -137,7 +144,26 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
                                       GError** error) {
    TextureGL* self = TEXTURE_GL(texture);
    VideoOutput* video_output = self->video_output;
 -  
++  gint64 populate_start = g_get_monotonic_time();
 +
 +  // The GL render context is created lazily here, on the raster thread, where
 +  // Flutter's EGL context is current. Until then (or if initialization failed
@@ -47,7 +62,7 @@ index da67216..6139964 100644
    gint32 required_width = (guint32)video_output_get_width(video_output);
    gint32 required_height = (guint32)video_output_get_height(video_output);
    
-@@ -265,9 +283,14 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
+@@ -265,25 +291,34 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
      // Render mpv frame to mpv's texture
      mpv_opengl_fbo fbo{(gint32)self->fbo, required_width, required_height, 0};
      int flip_y = 0;
@@ -61,9 +76,45 @@ index da67216..6139964 100644
 +        {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block_for_target_time},
          {MPV_RENDER_PARAM_INVALID, NULL},
      };
++    gint64 render_start = g_get_monotonic_time();
      mpv_render_context_render(render_context, params);
+-    
++    media_kit_mpv_render_us += g_get_monotonic_time() - render_start;
++
+     // Copy the rendered frame into the texture the EGLImage refers to.
++    gint64 blit_start = g_get_monotonic_time();
+     glBindFramebuffer(GL_READ_FRAMEBUFFER, self->fbo);
+     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, self->export_fbo);
+     glBlitFramebuffer(0, 0, required_width, required_height,
+                       0, 0, required_width, required_height,
+                       GL_COLOR_BUFFER_BIT, GL_NEAREST);
+-    
++
+     // Unbind FBO
+     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+-    
++
+     // Flush to ensure rendering is complete
+     glFinish();
++    media_kit_blit_us += g_get_monotonic_time() - blit_start;
+     
+     // Restore Flutter's context
+     eglMakeCurrent(flutter_display, flutter_draw, flutter_read, flutter_context);
+@@ -304,6 +339,10 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
+     *width = 1;
+     *height = 1;
+   }
+-  
++
++  ++media_kit_populate_count;
++  media_kit_populate_total_us += g_get_monotonic_time() - populate_start;
++  video_output_log_stats(video_output);
++
+   return TRUE;
+ }
+\ No newline at end of file
 diff --git a/media_kit_video/linux/video_output.cc b/media_kit_video/linux/video_output.cc
-index 2d907e4..a0f3a8b 100644
+index 2d907e4..236e1e8 100644
 --- a/media_kit_video/linux/video_output.cc
 +++ b/media_kit_video/linux/video_output.cc
 @@ -10,6 +10,7 @@
@@ -511,8 +562,8 @@ index 2d907e4..a0f3a8b 100644
 +  g_idle_add_full(G_PRIORITY_DEFAULT, video_output_switch_to_software_idle,
 +                  g_object_ref(self), g_object_unref);
 +#endif
-+}
-+
+ }
+ 
 +gboolean video_output_prepare_render(VideoOutput* self) {
 +  if (self->render_context != NULL) {
 +    return TRUE;
@@ -525,8 +576,8 @@ index 2d907e4..a0f3a8b 100644
 +    video_output_schedule_software_fallback(self);
 +  }
 +  return FALSE;
- }
- 
++}
++
 +// Flutter only uploads an external texture after it has been marked as having
 +// a frame available, but the mark callback is normally registered together
 +// with the render context - which this design defers to the first populate.
@@ -742,3 +793,71 @@ index 2d907e4..a0f3a8b 100644
    }
  #endif
    return self;
+@@ -490,3 +773,67 @@ void video_output_notify_texture_update(VideoOutput* self) {
+     self->texture_update_callback(id, width, height, context);
+   }
+ }
++
++extern gint64 media_kit_populate_count;
++extern gint64 media_kit_populate_total_us;
++extern gint64 media_kit_mpv_render_us;
++extern gint64 media_kit_blit_us;
++
++void video_output_log_stats(VideoOutput* self) {
++  static gint64 last_log = 0;
++  static gboolean enabled = FALSE;
++  static gboolean checked = FALSE;
++  if (!checked) {
++    checked = TRUE;
++    enabled = g_getenv("MK_STATS_LOG") != NULL;
++  }
++  if (!enabled) {
++    return;
++  }
++  gint64 now = g_get_monotonic_time();
++  if (now - last_log < 2000000) {
++    return;
++  }
++  last_log = now;
++  gint64 populates = media_kit_populate_count;
++  gint64 populate_total_us = media_kit_populate_total_us;
++  gint64 mpv_render_us = media_kit_mpv_render_us;
++  gint64 blit_us = media_kit_blit_us;
++  media_kit_populate_count = 0;
++  media_kit_populate_total_us = 0;
++  media_kit_mpv_render_us = 0;
++  media_kit_blit_us = 0;
++  gint64 drops = -1, decoder_drops = -1, vo_drops = -1;
++  double vf_fps = -1, display_fps = -1, container_fps = -1;
++  gint64 width = -1, height = -1;
++  char* hwdec = mpv_get_property_string(self->handle, "hwdec-current");
++  mpv_get_property(self->handle, "frame-drop-count", MPV_FORMAT_INT64, &drops);
++  mpv_get_property(self->handle, "decoder-frame-drop-count", MPV_FORMAT_INT64,
++                   &decoder_drops);
++  mpv_get_property(self->handle, "vo-drop-frame-count", MPV_FORMAT_INT64,
++                   &vo_drops);
++  mpv_get_property(self->handle, "estimated-vf-fps", MPV_FORMAT_DOUBLE,
++                   &vf_fps);
++  mpv_get_property(self->handle, "display-fps", MPV_FORMAT_DOUBLE,
++                   &display_fps);
++  mpv_get_property(self->handle, "container-fps", MPV_FORMAT_DOUBLE,
++                   &container_fps);
++  mpv_get_property(self->handle, "width", MPV_FORMAT_INT64, &width);
++  mpv_get_property(self->handle, "height", MPV_FORMAT_INT64, &height);
++  FILE* file = fopen("/tmp/mpv_stats.log", "a");
++  if (file != NULL) {
++    fprintf(file,
++            "pop/s=%.1f pop_ms=%.2f mpv_ms=%.2f blit_ms=%.2f drops=%lld "
++            "dec=%lld vo=%lld vf_fps=%.2f disp_fps=%.2f container_fps=%.2f "
++            "size=%lldx%lld hwdec=%s\n",
++            populates / 2.0,
++            populates > 0 ? populate_total_us / 1000.0 / populates : 0.0,
++            populates > 0 ? mpv_render_us / 1000.0 / populates : 0.0,
++            populates > 0 ? blit_us / 1000.0 / populates : 0.0,
++            (long long)drops, (long long)decoder_drops, (long long)vo_drops,
++            vf_fps, display_fps, container_fps, (long long)width,
++            (long long)height, hwdec ? hwdec : "(null)");
++    fclose(file);
++  }
++  mpv_free(hwdec);
++}
