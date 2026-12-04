@@ -266,15 +266,19 @@ if ($platform.ToLower() -eq "linux") {
     }
 
     Push-Location $CnativeapiDir.FullName
-    # Cached pub checkouts may already carry a previous version of the patch,
-    # so always start from the pristine dependency revision.
-    git reset --hard HEAD | Out-Null
-    git apply "$env:GITHUB_WORKSPACE/lib/scripts/cnativeapi_newmenu.patch"
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "cnativeapi NewMenu patch applied"
+    # Hosted pub packages have no .git checkout; this patch has not changed,
+    # so the marker check is sufficient.
+    $CnativeapiFile = Join-Path $CnativeapiDir.FullName "cxx_impl/src/platform/linux/tray_icon_linux.cpp"
+    if (Select-String -Quiet -Path $CnativeapiFile -Pattern 'EmitSignal\("NewMenu"\)') {
+        Write-Host "cnativeapi NewMenu patch already applied"
     } else {
-        Pop-Location
-        throw "Failed to apply cnativeapi NewMenu patch"
+        git apply "$env:GITHUB_WORKSPACE/lib/scripts/cnativeapi_newmenu.patch"
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "cnativeapi NewMenu patch applied"
+        } else {
+            Pop-Location
+            throw "Failed to apply cnativeapi NewMenu patch"
+        }
     }
     Pop-Location
 
