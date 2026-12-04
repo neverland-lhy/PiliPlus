@@ -23,48 +23,24 @@ index 2c7a930..16d0b6b 100644
  #endif  // VIDEO_OUTPUT_H_
 \ No newline at end of file
 diff --git a/media_kit_video/linux/texture_gl.cc b/media_kit_video/linux/texture_gl.cc
-index da67216..852b74e 100644
+index da67216..79868ab 100644
 --- a/media_kit_video/linux/texture_gl.cc
 +++ b/media_kit_video/linux/texture_gl.cc
-@@ -11,6 +11,37 @@
+@@ -11,6 +11,13 @@
  #include <epoxy/gl.h>
  #include <epoxy/egl.h>
  
 +#include <stdio.h>
-+#include <string.h>
 +
 +gint64 media_kit_populate_count = 0;
 +gint64 media_kit_populate_total_us = 0;
 +gint64 media_kit_mpv_render_us = 0;
 +gint64 media_kit_blit_us = 0;
-+int media_kit_mode = 0;
-+
-+// /tmp/mpv_mode: "nofinish" => glFlush instead of glFinish;
-+//                "direct"   => render straight into the exported texture.
-+static int media_kit_render_mode(void) {
-+  FILE* file = fopen("/tmp/mpv_mode", "r");
-+  if (file == NULL) {
-+    return 0;
-+  }
-+  char buffer[32] = {0};
-+  if (fgets(buffer, sizeof(buffer), file) == NULL) {
-+    buffer[0] = 0;
-+  }
-+  fclose(file);
-+  int mode = 0;
-+  if (strstr(buffer, "nofinish") != NULL) {
-+    mode |= 1;
-+  }
-+  if (strstr(buffer, "direct") != NULL) {
-+    mode |= 2;
-+  }
-+  return mode;
-+}
 +
  // EGLImage extension function pointers
  typedef EGLImageKHR (*PFNEGLCREATEIMAGEKHRPROC)(EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLint *attrib_list);
  typedef EGLBoolean (*PFNEGLDESTROYIMAGEKHRPROC)(EGLDisplay dpy, EGLImageKHR image);
-@@ -137,7 +168,26 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
+@@ -137,7 +144,26 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
                                       GError** error) {
    TextureGL* self = TEXTURE_GL(texture);
    VideoOutput* video_output = self->video_output;
@@ -92,22 +68,9 @@ index da67216..852b74e 100644
    gint32 required_width = (guint32)video_output_get_width(video_output);
    gint32 required_height = (guint32)video_output_get_height(video_output);
    
-@@ -259,31 +309,49 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
-     // Switch to mpv's isolated context for rendering
-     eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, egl_context);
-     
--    // Bind mpv's FBO
--    glBindFramebuffer(GL_FRAMEBUFFER, self->fbo);
--    
-+    // Bind mpv's FBO (or the exported texture's FBO in direct mode)
-+    int mode = media_kit_render_mode();
-+    media_kit_mode = mode;
-+    GLuint render_fbo = (mode & 2) != 0 ? self->export_fbo : self->fbo;
-+    glBindFramebuffer(GL_FRAMEBUFFER, render_fbo);
-+
+@@ -265,25 +291,34 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
      // Render mpv frame to mpv's texture
--    mpv_opengl_fbo fbo{(gint32)self->fbo, required_width, required_height, 0};
-+    mpv_opengl_fbo fbo{(gint32)render_fbo, required_width, required_height, 0};
+     mpv_opengl_fbo fbo{(gint32)self->fbo, required_width, required_height, 0};
      int flip_y = 0;
 +    // Do not block Flutter's raster thread waiting for the frame's target
 +    // presentation time; without report_swap the wait only stalls rendering
@@ -125,38 +88,25 @@ index da67216..852b74e 100644
 +    media_kit_mpv_render_us += g_get_monotonic_time() - render_start;
 +
      // Copy the rendered frame into the texture the EGLImage refers to.
--    glBindFramebuffer(GL_READ_FRAMEBUFFER, self->fbo);
--    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, self->export_fbo);
--    glBlitFramebuffer(0, 0, required_width, required_height,
--                      0, 0, required_width, required_height,
--                      GL_COLOR_BUFFER_BIT, GL_NEAREST);
--    
 +    gint64 blit_start = g_get_monotonic_time();
-+    if ((mode & 2) == 0) {
-+      glBindFramebuffer(GL_READ_FRAMEBUFFER, self->fbo);
-+      glBindFramebuffer(GL_DRAW_FRAMEBUFFER, self->export_fbo);
-+      glBlitFramebuffer(0, 0, required_width, required_height,
-+                        0, 0, required_width, required_height,
-+                        GL_COLOR_BUFFER_BIT, GL_NEAREST);
-+    }
+     glBindFramebuffer(GL_READ_FRAMEBUFFER, self->fbo);
+     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, self->export_fbo);
+     glBlitFramebuffer(0, 0, required_width, required_height,
+                       0, 0, required_width, required_height,
+                       GL_COLOR_BUFFER_BIT, GL_NEAREST);
+-    
 +
      // Unbind FBO
      glBindFramebuffer(GL_FRAMEBUFFER, 0);
 -    
--    // Flush to ensure rendering is complete
--    glFinish();
 +
-+    if ((mode & 1) != 0) {
-+      glFlush();
-+    } else {
-+      // Flush to ensure rendering is complete
-+      glFinish();
-+    }
+     // Flush to ensure rendering is complete
+     glFinish();
 +    media_kit_blit_us += g_get_monotonic_time() - blit_start;
      
      // Restore Flutter's context
      eglMakeCurrent(flutter_display, flutter_draw, flutter_read, flutter_context);
-@@ -304,6 +372,10 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
+@@ -304,6 +339,10 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
      *width = 1;
      *height = 1;
    }
@@ -170,7 +120,7 @@ index da67216..852b74e 100644
  }
 \ No newline at end of file
 diff --git a/media_kit_video/linux/video_output.cc b/media_kit_video/linux/video_output.cc
-index 2d907e4..39cd9ea 100644
+index 2d907e4..eeb4f09 100644
 --- a/media_kit_video/linux/video_output.cc
 +++ b/media_kit_video/linux/video_output.cc
 @@ -10,6 +10,8 @@
@@ -850,7 +800,7 @@ index 2d907e4..39cd9ea 100644
    }
  #endif
    return self;
-@@ -490,3 +774,68 @@ void video_output_notify_texture_update(VideoOutput* self) {
+@@ -490,3 +774,67 @@ void video_output_notify_texture_update(VideoOutput* self) {
      self->texture_update_callback(id, width, height, context);
    }
  }
@@ -859,7 +809,6 @@ index 2d907e4..39cd9ea 100644
 +extern gint64 media_kit_populate_total_us;
 +extern gint64 media_kit_mpv_render_us;
 +extern gint64 media_kit_blit_us;
-+extern int media_kit_mode;
 +
 +void video_output_log_stats(VideoOutput* self) {
 +  static gint64 last_log = 0;
@@ -907,14 +856,14 @@ index 2d907e4..39cd9ea 100644
 +    fprintf(file,
 +            "pop/s=%.1f pop_ms=%.2f mpv_ms=%.2f blit_ms=%.2f drops=%lld "
 +            "dec=%lld vo=%lld vf_fps=%.2f disp_fps=%.2f container_fps=%.2f "
-+            "size=%lldx%lld hwdec=%s mode=%d\n",
++            "size=%lldx%lld hwdec=%s\n",
 +            populates / 2.0,
 +            populates > 0 ? populate_total_us / 1000.0 / populates : 0.0,
 +            populates > 0 ? mpv_render_us / 1000.0 / populates : 0.0,
 +            populates > 0 ? blit_us / 1000.0 / populates : 0.0,
 +            (long long)drops, (long long)decoder_drops, (long long)vo_drops,
 +            vf_fps, display_fps, container_fps, (long long)width,
-+            (long long)height, hwdec ? hwdec : "(null)", media_kit_mode);
++            (long long)height, hwdec ? hwdec : "(null)");
 +    fclose(file);
 +  }
 +  mpv_free(hwdec);
