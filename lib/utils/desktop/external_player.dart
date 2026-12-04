@@ -19,6 +19,7 @@ abstract final class ExternalPlayer {
     final String? audio = dataSource.audioSource;
     final List<String> args = [
       '--title=PiliPlus',
+      if (Platform.isLinux) '--input-ipc-server=/tmp/piliplus-mpv.sock',
       if (isNetwork)
         '--http-header-fields=User-Agent: ${BrowserUa.pc},'
             'Referer: ${HttpString.baseUrl}',
