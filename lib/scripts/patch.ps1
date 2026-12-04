@@ -252,8 +252,9 @@ flutter pub get
 # Linux native patches:
 # - cnativeapi: emit the SNI `NewMenu` signal so KDE Plasma notices a context
 #   menu attached after the tray item was registered.
-# - media_kit_video: create the GL render context on the raster thread and stop
-#   blocking it on mpv's target presentation time.
+# - media_kit_video: create the GL render context from the platform thread via
+#   GDK's EGL display (raster-thread fallback), and stop blocking it on mpv's
+#   target presentation time.
 if ($platform.ToLower() -eq "linux") {
     $CnativeapiDir = Get-ChildItem "$PubCacheDir/hosted/pub.dev" -Directory -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -like "cnativeapi-*" } |

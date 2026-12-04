@@ -1,5 +1,5 @@
 diff --git a/media_kit_video/linux/include/media_kit_video/video_output.h b/media_kit_video/linux/include/media_kit_video/video_output.h
-index 2c7a930..431a162 100644
+index 2c7a930..66d7860 100644
 --- a/media_kit_video/linux/include/media_kit_video/video_output.h
 +++ b/media_kit_video/linux/include/media_kit_video/video_output.h
 @@ -108,4 +108,12 @@ gint64 video_output_get_texture_id(VideoOutput* self);
@@ -7,10 +7,10 @@ index 2c7a930..431a162 100644
  void video_output_notify_texture_update(VideoOutput* self);
  
 +/**
-+ * @brief Initializes the OpenGL render context on first use, on the
-+ * Flutter raster thread (the only thread where Flutter's EGL context is
-+ * current). Falls back to software rendering if initialization fails.
-+ * Returns TRUE once a render context is available.
++ * @brief Initializes the OpenGL render context if it was not created from the
++ * platform thread at construction time. Called on the Flutter raster thread,
++ * where Flutter's EGL context is current. Falls back to software rendering if
++ * initialization fails. Returns TRUE once a render context is available.
 + */
 +gboolean video_output_prepare_render(VideoOutput* self);
 +
@@ -63,10 +63,10 @@ index da67216..6139964 100644
      };
      mpv_render_context_render(render_context, params);
 diff --git a/media_kit_video/linux/video_output.cc b/media_kit_video/linux/video_output.cc
-index 2d907e4..21cb269 100644
+index 2d907e4..5b33099 100644
 --- a/media_kit_video/linux/video_output.cc
 +++ b/media_kit_video/linux/video_output.cc
-@@ -33,6 +33,10 @@ struct _VideoOutput {
+@@ -33,6 +33,11 @@ struct _VideoOutput {
    gpointer texture_update_callback_context;
    FlTextureRegistrar* texture_registrar;
    gboolean destroyed;
@@ -74,15 +74,17 @@ index 2d907e4..21cb269 100644
 +   * render context is created lazily from the first texture populate call. */
 +  gboolean hardware_acceleration_pending;
 +  gboolean software_fallback_scheduled;
++  gint hardware_kick_attempts;
  };
  
  G_DEFINE_TYPE(VideoOutput, video_output, G_TYPE_OBJECT)
-@@ -115,9 +119,220 @@ static void video_output_init(VideoOutput* self) {
+@@ -115,9 +120,377 @@ static void video_output_init(VideoOutput* self) {
    self->texture_update_callback_context = NULL;
    self->texture_registrar = NULL;
    self->destroyed = FALSE;
 +  self->hardware_acceleration_pending = FALSE;
 +  self->software_fallback_scheduled = FALSE;
++  self->hardware_kick_attempts = 0;
    g_mutex_init(&self->mutex);
  }
  
@@ -141,6 +143,140 @@ index 2d907e4..21cb269 100644
 +  return TRUE;
 +}
 +#endif
++
++// Returns the EGL display backing the GTK window without requiring a current
++// context, i.e. callable from the platform thread. Mesa keys displays by the
++// native display, so this is the same EGLDisplay Flutter's raster thread uses.
++static EGLDisplay video_output_platform_egl_display(void) {
++  GdkDisplay* gdk_display = gdk_display_get_default();
++  if (gdk_display == NULL) {
++    return EGL_NO_DISPLAY;
++  }
++#ifdef GDK_WINDOWING_WAYLAND
++  if (GDK_IS_WAYLAND_DISPLAY(gdk_display)) {
++    return eglGetPlatformDisplay(
++        EGL_PLATFORM_WAYLAND_KHR,
++        gdk_wayland_display_get_wl_display(gdk_display), NULL);
++  }
++#endif
++#ifdef GDK_WINDOWING_X11
++  if (GDK_IS_X11_DISPLAY(gdk_display)) {
++    return eglGetPlatformDisplay(EGL_PLATFORM_X11_KHR,
++                                 gdk_x11_display_get_xdisplay(gdk_display),
++                                 NULL);
++  }
++#endif
++  return EGL_NO_DISPLAY;
++}
++
++// Creates the isolated EGL context & mpv's render context from the platform
++// thread using an EGLDisplay obtained from GDK. Creating it here (instead of
++// lazily on the first texture populate) lets mpv configure its video output
++// immediately: Flutter's Video widget only mounts the external texture after
++// mpv reports a non-zero size, and mpv only reports one after its render
++// context exists - deferring to populate deadlocks both.
++static gboolean video_output_create_hardware_early(VideoOutput* self) {
++  EGLDisplay display = video_output_platform_egl_display();
++  if (display == EGL_NO_DISPLAY) {
++    g_printerr("media_kit: VideoOutput: No EGL display available.\n");
++    return FALSE;
++  }
++  if (!eglInitialize(display, NULL, NULL)) {
++    g_printerr("media_kit: VideoOutput: eglInitialize failed: 0x%x\n",
++               eglGetError());
++    return FALSE;
++  }
++  eglBindAPI(EGL_OPENGL_ES_API);
++
++  EGLint config_attribs[] = {
++      EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
++      EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
++      EGL_RED_SIZE, 8,
++      EGL_GREEN_SIZE, 8,
++      EGL_BLUE_SIZE, 8,
++      EGL_NONE,
++  };
++  EGLConfig config = NULL;
++  EGLint num_configs = 0;
++  if (!eglChooseConfig(display, config_attribs, &config, 1, &num_configs) ||
++      num_configs <= 0) {
++    g_printerr("media_kit: VideoOutput: eglChooseConfig failed: 0x%x\n",
++               eglGetError());
++    return FALSE;
++  }
++
++  EGLint context_attribs[] = {
++      EGL_CONTEXT_CLIENT_VERSION, 2,
++      EGL_NONE,
++  };
++  EGLContext context =
++      eglCreateContext(display, config, EGL_NO_CONTEXT, context_attribs);
++  if (context == EGL_NO_CONTEXT) {
++    g_printerr("media_kit: VideoOutput: eglCreateContext failed: 0x%x\n",
++               eglGetError());
++    return FALSE;
++  }
++  EGLint surface_attribs[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
++  EGLSurface surface = eglCreatePbufferSurface(display, config, surface_attribs);
++  if (!eglMakeCurrent(display, surface, surface, context)) {
++    g_printerr("media_kit: VideoOutput: eglMakeCurrent failed: 0x%x\n",
++               eglGetError());
++    eglDestroyContext(display, context);
++    if (surface != EGL_NO_SURFACE) {
++      eglDestroySurface(display, surface);
++    }
++    return FALSE;
++  }
++
++  mpv_opengl_init_params gl_init_params{
++      [](auto, auto name) { return (void*)eglGetProcAddress(name); },
++      NULL,
++  };
++  mpv_render_param params[] = {
++      {MPV_RENDER_PARAM_API_TYPE, (void*)MPV_RENDER_API_TYPE_OPENGL},
++      {MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, (void*)&gl_init_params},
++      {MPV_RENDER_PARAM_INVALID, (void*)0},
++      {MPV_RENDER_PARAM_INVALID, (void*)0},
++  };
++  GdkDisplay* gdk_display = gdk_display_get_default();
++  if (GDK_IS_WAYLAND_DISPLAY(gdk_display)) {
++    params[2].type = MPV_RENDER_PARAM_WL_DISPLAY;
++    params[2].data = gdk_wayland_display_get_wl_display(gdk_display);
++  } else if (GDK_IS_X11_DISPLAY(gdk_display)) {
++    params[2].type = MPV_RENDER_PARAM_X11_DISPLAY;
++    params[2].data = gdk_x11_display_get_xdisplay(gdk_display);
++  }
++
++  if (mpv_render_context_create(&self->render_context, self->handle, params) !=
++      0) {
++    g_printerr("media_kit: VideoOutput: Failed to create mpv_render_context.\n");
++    eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++    eglDestroyContext(display, context);
++    eglDestroySurface(display, surface);
++    self->render_context = NULL;
++    return FALSE;
++  }
++
++  self->egl_display = display;
++  self->egl_context = context;
++  self->egl_surface = surface;
++
++  mpv_render_context_set_update_callback(
++      self->render_context,
++      [](void* data) {
++        VideoOutput* self = (VideoOutput*)data;
++        if (self->destroyed || self->texture_gl == NULL) {
++          return;
++        }
++        fl_texture_registrar_mark_texture_frame_available(
++            self->texture_registrar, FL_TEXTURE(self->texture_gl));
++      },
++      self);
++
++  // mpv renders on the raster thread; leave no context current here.
++  eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++  return TRUE;
++}
 +
 +// Creates the isolated EGL context and mpv's OpenGL render context. This must
 +// run on the raster thread, where Flutter's EGL context is current; on other
@@ -295,10 +431,32 @@ index 2d907e4..21cb269 100644
 +  return FALSE;
 +}
 +
++// Flutter only uploads an external texture after it has been marked as having
++// a frame available, but the mark callback is normally registered together
++// with the render context - which this design defers to the first populate.
++// Mark the placeholder texture periodically until that first populate happens.
++// The first populate may be arbitrarily late (the player UI stays paused at
++// 1x1 until the user starts playback), so never stop; only throttle.
++static gboolean video_output_kick_hardware_init(gpointer data) {
++  VideoOutput* self = VIDEO_OUTPUT(data);
++  if (self->destroyed || !self->hardware_acceleration_pending ||
++      self->texture_gl == NULL) {
++    return G_SOURCE_REMOVE;
++  }
++  ++self->hardware_kick_attempts;
++  if (self->hardware_kick_attempts > 100 &&
++      self->hardware_kick_attempts % 10 != 0) {
++    return G_SOURCE_CONTINUE;
++  }
++  fl_texture_registrar_mark_texture_frame_available(
++      self->texture_registrar, FL_TEXTURE(self->texture_gl));
++  return G_SOURCE_CONTINUE;
++}
++
  VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
                                FlView* view,
                                gint64 handle,
-@@ -140,169 +355,23 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
+@@ -140,169 +513,33 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
    // mpv_set_option_string(self->handle, "video-timing-offset", "0");
    gboolean hardware_acceleration_supported = FALSE;
    if (self->configuration.enable_hardware_acceleration) {
@@ -408,17 +566,25 @@ index 2d907e4..21cb269 100644
 -        } else {
 -          g_printerr("media_kit: VideoOutput: Failed to create isolated EGL context. Error: 0x%x\n", eglGetError());
 -        }
--      } else {
--        g_printerr("media_kit: VideoOutput: Could not obtain Flutter's EGL config.\n");
--      }
 +    // Flutter's EGL context is only current on the raster thread, so the
 +    // render context is created from the first texture populate call instead
 +    // of here (see video_output_prepare_render).
 +    self->texture_gl = texture_gl_new(self);
 +    if (fl_texture_registrar_register_texture(texture_registrar,
 +                                              FL_TEXTURE(self->texture_gl))) {
-+      self->hardware_acceleration_pending = TRUE;
-+      hardware_acceleration_supported = TRUE;
++      // Preferred: configure mpv right away from the platform thread so it
++      // reports the video size and Flutter mounts the Texture widget.
++      if (video_output_create_hardware_early(self)) {
++        hardware_acceleration_supported = TRUE;
+       } else {
+-        g_printerr("media_kit: VideoOutput: Could not obtain Flutter's EGL config.\n");
++        // Fallback: defer to the first texture populate (raster thread).
++        self->hardware_acceleration_pending = TRUE;
++        hardware_acceleration_supported = TRUE;
++        g_timeout_add_full(G_PRIORITY_DEFAULT, 50,
++                           video_output_kick_hardware_init, g_object_ref(self),
++                           g_object_unref);
+       }
      } else {
 -      g_printerr("media_kit: VideoOutput: EGL display or context is invalid.\n");
 +      g_printerr("media_kit: VideoOutput: Failed to register texture.\n");

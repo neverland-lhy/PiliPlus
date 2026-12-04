@@ -20,7 +20,8 @@ else
   echo "cnativeapi: NewMenu patch applied"
 fi
 
-# media_kit_video: deferred GL init on the raster thread + non-blocking render.
+# media_kit_video: early GL init from the platform thread (raster fallback)
+# + non-blocking render.
 # Two media-kit forks are present in the pub cache; pick the one used for
 # media_kit_video (it contains the EGLImage export texture).
 MEDIAKIT_FILE=""
