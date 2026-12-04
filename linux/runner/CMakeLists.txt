@@ -21,6 +21,13 @@ apply_standard_settings(${BINARY_NAME})
 add_definitions(-DAPPLICATION_ID="${APPLICATION_ID}")
 
 # Add dependency libraries. Add any application-specific dependencies here.
+#
+# Flutter 3.50's engine exports libunwind entry points (_Unwind_RaiseException,
+# _Unwind_Resume). Because the engine precedes libgcc_s in the global symbol
+# scope, every later library binds unwinding to the engine's static copy;
+# libmpv's LuaJIT then crashes on the first Lua error. Linking libgcc_s first
+# makes the system unwinder win, as it did with Flutter 3.47.
+target_link_options(${BINARY_NAME} PRIVATE "-Wl,--no-as-needed" "-lgcc_s")
 target_link_libraries(${BINARY_NAME} PRIVATE flutter)
 target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::GTK)
 
