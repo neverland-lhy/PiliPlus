@@ -1,0 +1,30 @@
+--- a/cxx_impl/src/platform/linux/tray_icon_linux.cpp
++++ b/cxx_impl/src/platform/linux/tray_icon_linux.cpp
+@@ -136,6 +136,7 @@
+     "    <signal name='NewAttentionIcon'/>"
+     "    <signal name='NewOverlayIcon'/>"
+     "    <signal name='NewToolTip'/>"
++    "    <signal name='NewMenu'/>"
+     "    <signal name='XAyatanaNewLabel'>"
+     "      <arg type='s' name='label'/>"
+     "      <arg type='s' name='guide'/>"
+@@ -1279,6 +1280,9 @@
+   pimpl_->EmitSignal("NewStatus",
+                      g_variant_new("(s)", pimpl_->visible_ ? "Active" : "Passive"));
+   pimpl_->EmitMenuPropertiesChanged();
++  // Plasma only (re)reads the Menu property on the SNI NewMenu signal; the
++  // item is registered from the constructor, before a menu can be attached.
++  pimpl_->EmitSignal("NewMenu");
+   if (pimpl_->connection_ && pimpl_->menu_registration_id_ != 0) {
+     g_dbus_connection_emit_signal(pimpl_->connection_, nullptr, "/StatusNotifierItem/Menu",
+                                   "com.canonical.dbusmenu", "LayoutUpdated",
+@@ -1319,6 +1323,9 @@
+   pimpl_->EmitSignal("NewStatus",
+                      g_variant_new("(s)", pimpl_->visible_ ? "Active" : "Passive"));
+   pimpl_->EmitMenuPropertiesChanged();
++  // The Menu property is only exported once the trigger is not None, so a
++  // menu attached before this call becomes visible only now.
++  pimpl_->EmitSignal("NewMenu");
+ }
+ 
+ ContextMenuTrigger TrayIcon::GetContextMenuTrigger() {

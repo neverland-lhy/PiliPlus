@@ -140,10 +140,18 @@ class WindowController {
   }
 
   Future<void> onClose() async {
-    await GStorage.compact();
-    await GStorage.close();
-    TrayController.instance.dispose();
-    DeviceUtils.exitApp();
+    try {
+      // Never let a stuck compaction/close keep the app alive after the user
+      // chose "退出" from the tray menu.
+      await GStorage.compact().timeout(const Duration(seconds: 2));
+      await GStorage.close().timeout(const Duration(seconds: 2));
+    } catch (_) {
+    } finally {
+      try {
+        TrayController.instance.dispose();
+      } catch (_) {}
+      DeviceUtils.exitApp();
+    }
   }
 
   void _setOpacityOnWindows(double opacity) {

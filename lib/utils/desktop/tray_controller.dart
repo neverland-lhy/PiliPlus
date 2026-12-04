@@ -30,6 +30,14 @@ class TrayController {
 
     _trayIcon = trayIcon;
     _trayListenerId = trayIcon.addListener(_trayListener);
+
+    // "KDE: Activate on a click, ContextMenu on a right click"。
+    // Set this before attaching the menu: Linux panels only export the menu
+    // once the trigger is not `none`, and Plasma reads it on the first refresh.
+    if (Platform.isLinux) {
+      trayIcon.setContextMenuTrigger(.rightClicked);
+    }
+
     _icon = ImageAsset.fromAsset(
       Platform.isWindows ? Assets.logoIco : Assets.logoLarge,
     );
@@ -51,11 +59,6 @@ class TrayController {
     }
 
     trayIcon.setVisible(true);
-
-    // "KDE: Activate on a click, ContextMenu on a right click"。
-    if (Platform.isLinux) {
-      trayIcon.setContextMenuTrigger(.rightClicked);
-    }
   }
 
   void _addTrayMenuItem(Menu menu, String label, void Function() onTap) {

@@ -249,6 +249,66 @@ try {
 
 flutter pub get
 
+# Linux native patches:
+# - cnativeapi: emit the SNI `NewMenu` signal so KDE Plasma notices a context
+#   menu attached after the tray item was registered.
+# - media_kit_video: create the GL render context on the raster thread and stop
+#   blocking it on mpv's target presentation time.
+if ($platform.ToLower() -eq "linux") {
+    $CnativeapiDir = Get-ChildItem "$PubCacheDir/hosted/pub.dev" -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like "cnativeapi-*" } |
+        Sort-Object Name |
+        Select-Object -Last 1
+
+    if (-not $CnativeapiDir) {
+        throw "cnativeapi package not found in pub cache"
+    }
+
+    Push-Location $CnativeapiDir.FullName
+    $CnativeapiFile = Join-Path $CnativeapiDir.FullName "cxx_impl/src/platform/linux/tray_icon_linux.cpp"
+    if (Select-String -Quiet -Path $CnativeapiFile -Pattern 'EmitSignal\("NewMenu"\)') {
+        Write-Host "cnativeapi NewMenu patch already applied"
+    } else {
+        git apply "$env:GITHUB_WORKSPACE/lib/scripts/cnativeapi_newmenu.patch"
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "cnativeapi NewMenu patch applied"
+        } else {
+            Pop-Location
+            throw "Failed to apply cnativeapi NewMenu patch"
+        }
+    }
+    Pop-Location
+
+    $MediaKitVideoDir = Get-ChildItem "$PubCacheDir/git" -Directory -ErrorAction SilentlyContinue |
+        Where-Object {
+            $videoOutput = Join-Path $_.FullName "media_kit_video/linux/video_output.cc"
+            $textureGl = Join-Path $_.FullName "media_kit_video/linux/texture_gl.cc"
+            (Test-Path $videoOutput) -and
+            (Test-Path $textureGl) -and
+            (Select-String -Quiet -Path $textureGl -Pattern "export_texture")
+        } |
+        Select-Object -First 1
+
+    if (-not $MediaKitVideoDir) {
+        throw "media_kit_video git checkout not found in pub cache"
+    }
+
+    Push-Location $MediaKitVideoDir.FullName
+    $MediaKitVideoOutput = Join-Path $MediaKitVideoDir.FullName "media_kit_video/linux/video_output.cc"
+    if (Select-String -Quiet -Path $MediaKitVideoOutput -Pattern "video_output_prepare_render") {
+        Write-Host "media_kit_video Linux render patch already applied"
+    } else {
+        git apply "$env:GITHUB_WORKSPACE/lib/scripts/media_kit_video_linux.patch"
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "media_kit_video Linux render patch applied"
+        } else {
+            Pop-Location
+            throw "Failed to apply media_kit_video Linux render patch"
+        }
+    }
+    Pop-Location
+}
+
 $MaterialUiDir = Get-ChildItem "$PubCacheDir/hosted/pub.dev" -Directory |
     Where-Object { $_.Name -like "material_ui-*" } |
     Select-Object -Last 1
