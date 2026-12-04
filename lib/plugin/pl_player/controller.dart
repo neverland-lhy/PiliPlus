@@ -34,6 +34,7 @@ import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/android/android_helper.dart';
 import 'package:PiliPlus/utils/android/bindings.g.dart';
 import 'package:PiliPlus/utils/asset_utils.dart';
+import 'package:PiliPlus/utils/desktop/external_player.dart';
 import 'package:PiliPlus/utils/desktop/window_controller.dart';
 import 'package:PiliPlus/utils/device_utils.dart';
 import 'package:PiliPlus/utils/duration_utils.dart';
@@ -76,6 +77,11 @@ typedef PlayOwner = ({String tag, Type? type});
 class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   Player? _videoPlayerController;
   VideoController? _videoController;
+
+  /// TRUE when the media is being played by the system mpv process instead of
+  /// the in-app media_kit player (desktop "external player" setting).
+  bool usingExternalPlayer = false;
+  bool _externalPlayerActive = false;
 
   static PlPlayerController? _instance;
 
@@ -755,6 +761,19 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       if (_playerCount == 0) {
         return;
       }
+      _externalPlayerActive = false;
+      if (PlatformUtils.isDesktop && Pref.useExternalPlayer) {
+        _externalPlayerActive = await ExternalPlayer.launch(
+          dataSource,
+          start: seekTo,
+          isLive: isLive,
+        );
+        if (_externalPlayerActive) {
+          // mpv owns playback; keep the in-app player idle.
+          _autoPlay = false;
+        }
+      }
+      usingExternalPlayer = _externalPlayerActive;
       // 配置Player 音轨、字幕等等
       await _createVideoController(dataSource, seekTo, volume, rotate);
 
@@ -771,7 +790,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
       dataStatus.value = .loaded;
 
-      if (autoFullScreenFlag && autoEnterFullScreen) {
+      if (autoFullScreenFlag &&
+          autoEnterFullScreen &&
+          !_externalPlayerActive) {
         triggerFullScreen(status: true);
       }
 
@@ -916,6 +937,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       if (isAnim && superResolutionType.value != .disable) {
         await setShader();
       }
+    }
+
+    if (_externalPlayerActive) {
+      // The system mpv process is playing the media; leave media_kit idle so
+      // the player UI and its state still work.
+      return;
     }
 
     final Map<String, String> extras = {

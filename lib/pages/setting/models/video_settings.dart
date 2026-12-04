@@ -9,6 +9,7 @@ import 'package:PiliPlus/pages/setting/widgets/select_dialog.dart';
 import 'package:PiliPlus/plugin/pl_player/models/audio_output_type.dart';
 import 'package:PiliPlus/plugin/pl_player/models/hwdec_type.dart';
 import 'package:PiliPlus/utils/filtering_text.dart';
+import 'package:PiliPlus/utils/platform_utils.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
@@ -21,6 +22,15 @@ import 'package:material_design_icons_flutter/material_design_icons_flutter.dart
 import 'package:material_ui/material_ui.dart';
 
 List<SettingsModel> get videoSettings => [
+  if (PlatformUtils.isDesktop)
+    const SwitchModel(
+      title: '使用外部播放器播放',
+      subtitle: '调用系统 mpv 播放视频/直播，绕过 Flutter 合成以达到零掉帧；'
+          '播放进度和弹幕不会同步，需要已安装 mpv',
+      leading: Icon(Icons.open_in_new),
+      setKey: SettingBoxKey.useExternalPlayer,
+      defaultVal: false,
+    ),
   const SwitchModel(
     title: '开启硬解',
     subtitle: '以较低功耗播放视频，若异常卡死请关闭',

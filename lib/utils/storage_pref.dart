@@ -1002,6 +1002,9 @@ abstract final class Pref {
   static bool get minimizeOnExit =>
       _setting.get(SettingBoxKey.minimizeOnExit, defaultValue: true);
 
+  static bool get useExternalPlayer =>
+      _setting.get(SettingBoxKey.useExternalPlayer, defaultValue: false);
+
   static Size get windowSize {
     final List<double>? size = (_setting.get(SettingBoxKey.windowSize) as List?)
         ?.fromCast<double>();
