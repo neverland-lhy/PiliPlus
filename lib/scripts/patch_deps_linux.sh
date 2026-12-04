@@ -13,12 +13,14 @@ if [ -z "$CNATIVEAPI_DIR" ]; then
   exit 1
 fi
 CNATIVEAPI_FILE="$CNATIVEAPI_DIR/cxx_impl/src/platform/linux/tray_icon_linux.cpp"
-if grep -q 'EmitSignal("NewMenu")' "$CNATIVEAPI_FILE" 2>/dev/null; then
-  echo "cnativeapi: already patched"
-else
-  (cd "$CNATIVEAPI_DIR" && git apply "$ROOT/lib/scripts/cnativeapi_newmenu.patch")
-  echo "cnativeapi: NewMenu patch applied"
+if [ ! -f "$CNATIVEAPI_FILE" ]; then
+  echo "error: cnativeapi tray implementation not found" >&2
+  exit 1
 fi
+# Cached checkouts may carry an older patch revision; start from the pristine
+# dependency revision so the patch always matches this repository.
+(cd "$CNATIVEAPI_DIR" && git reset --hard -q HEAD && git apply "$ROOT/lib/scripts/cnativeapi_newmenu.patch")
+echo "cnativeapi: NewMenu patch applied"
 
 # media_kit_video: early GL init from the platform thread (raster fallback)
 # + non-blocking render.
@@ -39,9 +41,5 @@ if [ -z "$MEDIAKIT_FILE" ]; then
   echo "error: media_kit_video checkout not found in $PUB_CACHE/git; run 'flutter pub get' first" >&2
   exit 1
 fi
-if grep -q 'video_output_prepare_render' "$MEDIAKIT_FILE"; then
-  echo "media_kit_video: already patched"
-else
-  (cd "$MEDIAKIT_ROOT" && git apply "$ROOT/lib/scripts/media_kit_video_linux.patch")
-  echo "media_kit_video: Linux render patch applied"
-fi
+(cd "$MEDIAKIT_ROOT" && git reset --hard -q HEAD && git apply "$ROOT/lib/scripts/media_kit_video_linux.patch")
+echo "media_kit_video: Linux render patch applied"

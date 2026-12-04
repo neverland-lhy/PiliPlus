@@ -266,17 +266,15 @@ if ($platform.ToLower() -eq "linux") {
     }
 
     Push-Location $CnativeapiDir.FullName
-    $CnativeapiFile = Join-Path $CnativeapiDir.FullName "cxx_impl/src/platform/linux/tray_icon_linux.cpp"
-    if (Select-String -Quiet -Path $CnativeapiFile -Pattern 'EmitSignal\("NewMenu"\)') {
-        Write-Host "cnativeapi NewMenu patch already applied"
+    # Cached pub checkouts may already carry a previous version of the patch,
+    # so always start from the pristine dependency revision.
+    git reset --hard HEAD | Out-Null
+    git apply "$env:GITHUB_WORKSPACE/lib/scripts/cnativeapi_newmenu.patch"
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "cnativeapi NewMenu patch applied"
     } else {
-        git apply "$env:GITHUB_WORKSPACE/lib/scripts/cnativeapi_newmenu.patch"
-        if ($LASTEXITCODE -eq 0) {
-            Write-Host "cnativeapi NewMenu patch applied"
-        } else {
-            Pop-Location
-            throw "Failed to apply cnativeapi NewMenu patch"
-        }
+        Pop-Location
+        throw "Failed to apply cnativeapi NewMenu patch"
     }
     Pop-Location
 
@@ -295,17 +293,13 @@ if ($platform.ToLower() -eq "linux") {
     }
 
     Push-Location $MediaKitVideoDir.FullName
-    $MediaKitVideoOutput = Join-Path $MediaKitVideoDir.FullName "media_kit_video/linux/video_output.cc"
-    if (Select-String -Quiet -Path $MediaKitVideoOutput -Pattern "video_output_prepare_render") {
-        Write-Host "media_kit_video Linux render patch already applied"
+    git reset --hard HEAD | Out-Null
+    git apply "$env:GITHUB_WORKSPACE/lib/scripts/media_kit_video_linux.patch"
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "media_kit_video Linux render patch applied"
     } else {
-        git apply "$env:GITHUB_WORKSPACE/lib/scripts/media_kit_video_linux.patch"
-        if ($LASTEXITCODE -eq 0) {
-            Write-Host "media_kit_video Linux render patch applied"
-        } else {
-            Pop-Location
-            throw "Failed to apply media_kit_video Linux render patch"
-        }
+        Pop-Location
+        throw "Failed to apply media_kit_video Linux render patch"
     }
     Pop-Location
 }
