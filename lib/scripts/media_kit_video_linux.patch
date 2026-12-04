@@ -63,22 +63,75 @@ index da67216..6139964 100644
      };
      mpv_render_context_render(render_context, params);
 diff --git a/media_kit_video/linux/video_output.cc b/media_kit_video/linux/video_output.cc
-index 2d907e4..5b33099 100644
+index 2d907e4..5abe1ee 100644
 --- a/media_kit_video/linux/video_output.cc
 +++ b/media_kit_video/linux/video_output.cc
-@@ -33,6 +33,11 @@ struct _VideoOutput {
+@@ -24,6 +24,8 @@ struct _VideoOutput {
+   guint8* pixel_buffer;
+   TextureSW* texture_sw;
+   GMutex mutex; /* Only used in S/W rendering. */
++  GMutex callback_mutex; /* Guards |destroyed| & |texture_gl| against mpv's
++                            render update callback thread. */
+   mpv_handle* handle;
+   mpv_render_context* render_context;
+   gint64 width;
+@@ -33,23 +35,35 @@ struct _VideoOutput {
    gpointer texture_update_callback_context;
    FlTextureRegistrar* texture_registrar;
    gboolean destroyed;
-+  /* Flutter's EGL context is only current on the raster thread, so the GL
-+   * render context is created lazily from the first texture populate call. */
++  /* Set when the render context could not be created from the platform
++   * thread; creation is then retried from the first texture populate call. */
 +  gboolean hardware_acceleration_pending;
 +  gboolean software_fallback_scheduled;
 +  gint hardware_kick_attempts;
  };
  
  G_DEFINE_TYPE(VideoOutput, video_output, G_TYPE_OBJECT)
-@@ -115,9 +120,377 @@ static void video_output_init(VideoOutput* self) {
+ 
+ static void video_output_dispose(GObject* object) {
+   VideoOutput* self = VIDEO_OUTPUT(object);
++  // mpv invokes the update callback from its own thread; take the texture out
++  // of reach while holding the lock so an in-flight callback cannot mark a
++  // texture that is being unregistered below.
++  g_mutex_lock(&self->callback_mutex);
+   self->destroyed = TRUE;
+-  
++  TextureGL* texture_gl = self->texture_gl;
++  self->texture_gl = NULL;
++  g_mutex_unlock(&self->callback_mutex);
++
+   // Make sure that no more callbacks are invoked from mpv.
+   if (self->render_context) {
+     mpv_render_context_set_update_callback(self->render_context, NULL, NULL);
+   }
+ 
+   // H/W
+-  if (self->texture_gl) {
++  if (texture_gl != NULL) {
+     fl_texture_registrar_unregister_texture(self->texture_registrar,
+-                                            FL_TEXTURE(self->texture_gl));
++                                            FL_TEXTURE(texture_gl));
+     
+     // Save Flutter's current context before cleanup
+     EGLDisplay current_display = eglGetCurrentDisplay();
+@@ -77,7 +91,7 @@ static void video_output_dispose(GObject* object) {
+       self->egl_context = EGL_NO_CONTEXT;
+     }
+     
+-    g_object_unref(self->texture_gl);
++    g_object_unref(texture_gl);
+   }
+   // S/W
+   if (self->texture_sw) {
+@@ -92,6 +106,7 @@ static void video_output_dispose(GObject* object) {
+   }
+   
+   g_mutex_clear(&self->mutex);
++  g_mutex_clear(&self->callback_mutex);
+   G_OBJECT_CLASS(video_output_parent_class)->dispose(object);
+ }
+ 
+@@ -115,9 +130,381 @@ static void video_output_init(VideoOutput* self) {
    self->texture_update_callback_context = NULL;
    self->texture_registrar = NULL;
    self->destroyed = FALSE;
@@ -86,8 +139,9 @@ index 2d907e4..5b33099 100644
 +  self->software_fallback_scheduled = FALSE;
 +  self->hardware_kick_attempts = 0;
    g_mutex_init(&self->mutex);
- }
- 
++  g_mutex_init(&self->callback_mutex);
++}
++
 +// Creates the software rendering path. Must run on the GTK main thread.
 +#ifdef MPV_RENDER_API_TYPE_SW
 +static gboolean video_output_create_software(VideoOutput* self) {
@@ -265,11 +319,12 @@ index 2d907e4..5b33099 100644
 +      self->render_context,
 +      [](void* data) {
 +        VideoOutput* self = (VideoOutput*)data;
-+        if (self->destroyed || self->texture_gl == NULL) {
-+          return;
++        g_mutex_lock(&self->callback_mutex);
++        if (!self->destroyed && self->texture_gl != NULL) {
++          fl_texture_registrar_mark_texture_frame_available(
++              self->texture_registrar, FL_TEXTURE(self->texture_gl));
 +        }
-+        fl_texture_registrar_mark_texture_frame_available(
-+            self->texture_registrar, FL_TEXTURE(self->texture_gl));
++        g_mutex_unlock(&self->callback_mutex);
 +      },
 +      self);
 +
@@ -361,11 +416,12 @@ index 2d907e4..5b33099 100644
 +        self->render_context,
 +        [](void* data) {
 +          VideoOutput* self = (VideoOutput*)data;
-+          if (self->destroyed) {
-+            return;
++          g_mutex_lock(&self->callback_mutex);
++          if (!self->destroyed && self->texture_gl != NULL) {
++            fl_texture_registrar_mark_texture_frame_available(
++                self->texture_registrar, FL_TEXTURE(self->texture_gl));
 +          }
-+          fl_texture_registrar_mark_texture_frame_available(
-+              self->texture_registrar, FL_TEXTURE(self->texture_gl));
++          g_mutex_unlock(&self->callback_mutex);
 +        },
 +        self);
 +    ok = TRUE;
@@ -429,8 +485,8 @@ index 2d907e4..5b33099 100644
 +    video_output_schedule_software_fallback(self);
 +  }
 +  return FALSE;
-+}
-+
+ }
+ 
 +// Flutter only uploads an external texture after it has been marked as having
 +// a frame available, but the mark callback is normally registered together
 +// with the render context - which this design defers to the first populate.
@@ -453,10 +509,11 @@ index 2d907e4..5b33099 100644
 +  return G_SOURCE_CONTINUE;
 +}
 +
++
  VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
                                FlView* view,
                                gint64 handle,
-@@ -140,169 +513,33 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
+@@ -140,169 +527,32 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
    // mpv_set_option_string(self->handle, "video-timing-offset", "0");
    gboolean hardware_acceleration_supported = FALSE;
    if (self->configuration.enable_hardware_acceleration) {
@@ -566,9 +623,8 @@ index 2d907e4..5b33099 100644
 -        } else {
 -          g_printerr("media_kit: VideoOutput: Failed to create isolated EGL context. Error: 0x%x\n", eglGetError());
 -        }
-+    // Flutter's EGL context is only current on the raster thread, so the
-+    // render context is created from the first texture populate call instead
-+    // of here (see video_output_prepare_render).
++    // Fallback when the render context could not be created from the platform
++    // thread: defer it to the first texture populate (raster thread).
 +    self->texture_gl = texture_gl_new(self);
 +    if (fl_texture_registrar_register_texture(texture_registrar,
 +                                              FL_TEXTURE(self->texture_gl))) {
